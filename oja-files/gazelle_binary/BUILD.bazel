@@ -1,0 +1,29 @@
+load("@gazelle//:def.bzl", "gazelle_binary")
+
+# Oja's //:gazelle_binary: the same languages, in the same order.
+# `@gazelle//cmd/gazelle`, the binary Oja's go_gazelle runs, is the other asset.
+gazelle_binary(
+    name = "gazelle",
+    languages = [
+        "@gazelle//language/proto",
+        "@gazelle//language/go",
+        "@rules_python_gazelle_plugin//python",
+    ],
+    # The Python extension parses with tree-sitter through cgo.
+    pure = "off",
+    # Linux and Windows link the C runtime in, so the binary runs on any glibc
+    # (Oja's Linux targets are glibc 2.31) and needs no MinGW DLL. macOS cannot
+    # link statically.
+    static = select({
+        "@platforms//os:macos": "off",
+        "//conditions:default": "on",
+    }),
+)
+
+# rules_go links cgo only with a GCC-style compiler; on Windows that is MinGW,
+# whose toolchain only runs on an execution platform declaring it.
+platform(
+    name = "windows_mingw",
+    constraint_values = ["@rules_cc//cc/private/toolchain:mingw"],
+    parents = ["@platforms//host"],
+)
