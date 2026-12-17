@@ -1,0 +1,178 @@
+# Builds the gazelle binaries Oja runs once, from a pinned upstream release, and
+# publishes them as release assets with a SHA256SUMS file and build provenance
+# attestations. Oja downloads them with oja-files/prebuilt.bzl instead of
+# compiling gazelle.
+#
+# Tag `<upstream>-oja.<n>` (e.g. `v0.54.0-oja.1`) on the branch carrying this
+# workflow; the upstream tag `<upstream>` must exist in this repository.
+# oja-files/gazelle_binary/MODULE.bazel names the versions Oja uses (gazelle,
+# rules_go, rules_python, rules_python_gazelle_plugin and Go); move them with
+# Oja's MODULE.bazel, then tag a new release.
+name: Oja prebuilt gazelle
+
+on:
+  push:
+    tags: ["*-oja.*"]
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  USE_BAZEL_VERSION: "9.3.3"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            platform: linux-amd64
+          - runner: ubuntu-22.04-arm
+            platform: linux-arm64
+          - runner: macos-15
+            platform: darwin-arm64
+          - runner: windows-2022
+            platform: windows-amd64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The binaries are built from the BCR modules Oja resolves. The BCR's
+      # gazelle is upstream's release archive of the tag; check it is the tag.
+      - name: Check out the upstream tag
+        run: |
+          git -c core.autocrlf=false worktree add --detach upstream "refs/tags/${GITHUB_REF_NAME%-oja.*}"
+          git -C upstream log -1 --format='%H %s'
+
+      - name: Install MinGW
+        if: matrix.platform == 'windows-amd64'
+        run: |
+          # rules_go links cgo only with a GCC-style compiler; rules_cc finds
+          # MinGW under the MSYS2 root that BAZEL_SH names.
+          C:/msys64/usr/bin/pacman.exe -S --noconfirm --needed mingw-w64-x86_64-gcc
+          echo 'BAZEL_SH=C:\msys64\usr\bin\bash.exe' >> "${GITHUB_ENV}"
+
+      - name: Configure Bazel
+        working-directory: oja-files/gazelle_binary
+        run: |
+          case "${{ matrix.platform }}" in
+            darwin-*)
+              # Run on every supported macOS, not only the runner's.
+              echo "build --macos_minimum_os=13.0 --host_macos_minimum_os=13.0" >> user.bazelrc ;;
+            windows-*)
+              {
+                echo "startup --output_user_root=C:/b"
+                echo "startup --windows_enable_symlinks"
+                echo "build --extra_toolchains=@local_config_cc//:cc-toolchain-x64_windows_mingw"
+                echo "build --extra_execution_platforms=//:windows_mingw"
+              } >> user.bazelrc ;;
+          esac
+          touch user.bazelrc
+
+      - name: Build
+        working-directory: oja-files/gazelle_binary
+        run: |
+          set -euo pipefail
+          platform="${{ matrix.platform }}"
+          exe=""; [[ "${platform}" == windows-* ]] && exe=".exe"
+          go_version="$(sed -n 's/^GO_VERSION = "\(.*\)"$/\1/p' MODULE.bazel)"
+          upstream="${GITHUB_REF_NAME%-oja.*}"
+          grep -qx "bazel_dep(name = \"gazelle\", version = \"${upstream#v}\")" MODULE.bazel \
+            || { echo "MODULE.bazel does not build gazelle ${upstream#v}" >&2; exit 1; }
+          dist="${GITHUB_WORKSPACE}/dist"
+          mkdir -p "${dist}"
+
+          # <asset prefix> <label>. The asset names are what prebuilt.bzl expects.
+          binaries=(
+            # upstream's go_repository_tools, run by go_repository and go_deps
+            "go_repository_tools-fetch_repo @bazel_gazelle_go_repository_tools//:fetch_repo"
+            "go_repository_tools-gazelle @bazel_gazelle_go_repository_tools//:gazelle"
+            "go_repository_tools-generate_repo_config @bazel_gazelle_go_repository_tools//:generate_repo_config"
+            # Oja's //:gazelle_binary, and the gazelle Oja's go_gazelle runs
+            "gazelle_python //:gazelle"
+            "gazelle @gazelle//cmd/gazelle"
+          )
+          labels=(); for binary in "${binaries[@]}"; do labels+=("${binary#* }"); done
+          bazel build "${labels[@]}"
+          root="$(bazel info execution_root)"
+          for binary in "${binaries[@]}"; do
+            file="$(bazel cquery --output=files "${binary#* }")"
+            [[ -n "${file}" && "${file}" != *$'\n'* ]] || { echo "${binary#* } has no single output" >&2; exit 1; }
+            cp "${root}/${file}" "${dist}/${binary%% *}-go${go_version}-${platform}${exe}"
+          done
+
+          # Each gazelle_binary runs here, cgo and tree-sitter included.
+          smoke="${RUNNER_TEMP}/smoke"
+          mkdir -p "${smoke}/py" "${smoke}/go"
+          : > "${smoke}/MODULE.bazel"; : > "${smoke}/BUILD.bazel"
+          printf 'import os\n' > "${smoke}/py/a.py"
+          printf 'package smoke\n' > "${smoke}/go/a.go"
+          (
+            cd "${smoke}"
+            "${dist}/gazelle_python-go${go_version}-${platform}${exe}" update -go_prefix=example.com/smoke -mode=print py go > python.out
+            grep -q py_library python.out && grep -q go_library python.out
+            "${dist}/gazelle-go${go_version}-${platform}${exe}" update -go_prefix=example.com/smoke -mode=print go > go.out
+            grep -q go_library go.out
+          )
+          # Oja's Linux targets are glibc 2.31: nothing may need the runner's libc.
+          if [[ "${platform}" == linux-* ]]; then
+            for file in "${dist}"/*; do
+              file "${file}" | grep -Eq 'statically linked|static-pie linked' || { file "${file}"; exit 1; }
+            done
+          fi
+          ls -l "${dist}"
+
+      - name: Check the BCR gazelle is the upstream tag
+        if: matrix.platform == 'linux-amd64'
+        working-directory: oja-files/gazelle_binary
+        run: |
+          set -euo pipefail
+          module="$(bazel query --output=location @gazelle//:MODULE.bazel | sed 's|/MODULE.bazel:.*||')"
+          diff -r -x .git -x MODULE.bazel "${GITHUB_WORKSPACE}/upstream" "${module}"
+          diff <(grep -v '^    version = ' "${GITHUB_WORKSPACE}/upstream/MODULE.bazel") <(grep -v '^    version = ' "${module}/MODULE.bazel")
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum -- * | sort -k2 > SHA256SUMS && cat SHA256SUMS
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --verify-tag \
+            --title "${GITHUB_REF_NAME}" \
+            --notes "gazelle ${GITHUB_REF_NAME%-oja.*} binaries built by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}. Verify with \`gh attestation verify <file> --repo ${GITHUB_REPOSITORY}\`."
