@@ -1,13 +1,12 @@
-# Builds the gazelle binaries Oja runs once, from a pinned upstream release, and
-# publishes them as release assets with a SHA256SUMS file and build provenance
-# attestations. Oja downloads them with oja-files/prebuilt.bzl instead of
-# compiling gazelle.
+# Builds the tools gazelle's go_repository and go_deps run, from a pinned upstream
+# release, and publishes them as release assets with a SHA256SUMS file and build
+# provenance attestations. Oja downloads them instead of building them in a
+# repository rule.
 #
-# Tag `<upstream>-oja.<n>` (e.g. `v0.54.0-oja.1`) on the branch carrying this
+# Tag `<upstream>-oja.<n>` (e.g. `v0.55.0-oja.1`) on the branch carrying this
 # workflow; the upstream tag `<upstream>` must exist in this repository.
 # oja-files/gazelle_binary/MODULE.bazel names the versions Oja uses (gazelle,
-# rules_go, rules_python, rules_python_gazelle_plugin and Go); move them with
-# Oja's MODULE.bazel, then tag a new release.
+# rules_go and Go); move them with Oja's MODULE.bazel, then tag a new release.
 name: Oja prebuilt gazelle
 
 on:
@@ -53,14 +52,6 @@ jobs:
           git -c core.autocrlf=false worktree add --detach upstream "refs/tags/${GITHUB_REF_NAME%-oja.*}"
           git -C upstream log -1 --format='%H %s'
 
-      - name: Install MinGW
-        if: matrix.platform == 'windows-amd64'
-        run: |
-          # rules_go links cgo only with a GCC-style compiler; rules_cc finds
-          # MinGW under the MSYS2 root that BAZEL_SH names.
-          C:/msys64/usr/bin/pacman.exe -S --noconfirm --needed mingw-w64-x86_64-gcc
-          echo 'BAZEL_SH=C:\msys64\usr\bin\bash.exe' >> "${GITHUB_ENV}"
-
       - name: Configure Bazel
         working-directory: oja-files/gazelle_binary
         run: |
@@ -72,8 +63,6 @@ jobs:
               {
                 echo "startup --output_user_root=C:/b"
                 echo "startup --windows_enable_symlinks"
-                echo "build --extra_toolchains=@local_config_cc//:cc-toolchain-x64_windows_mingw"
-                echo "build --extra_execution_platforms=//:windows_mingw"
               } >> user.bazelrc ;;
           esac
           touch user.bazelrc
@@ -97,9 +86,6 @@ jobs:
             "go_repository_tools-fetch_repo @bazel_gazelle_go_repository_tools//:fetch_repo"
             "go_repository_tools-gazelle @bazel_gazelle_go_repository_tools//:gazelle"
             "go_repository_tools-generate_repo_config @bazel_gazelle_go_repository_tools//:generate_repo_config"
-            # Oja's //:gazelle_binary, and the gazelle Oja's go_gazelle runs
-            "gazelle_python //:gazelle"
-            "gazelle @gazelle//cmd/gazelle"
           )
           labels=(); for binary in "${binaries[@]}"; do labels+=("${binary#* }"); done
           bazel build "${labels[@]}"
@@ -110,17 +96,14 @@ jobs:
             cp "${root}/${file}" "${dist}/${binary%% *}-go${go_version}-${platform}${exe}"
           done
 
-          # Each gazelle_binary runs here, cgo and tree-sitter included.
+          # The gazelle that go_repository runs works on this platform.
           smoke="${RUNNER_TEMP}/smoke"
-          mkdir -p "${smoke}/py" "${smoke}/go"
+          mkdir -p "${smoke}/go"
           : > "${smoke}/MODULE.bazel"; : > "${smoke}/BUILD.bazel"
-          printf 'import os\n' > "${smoke}/py/a.py"
           printf 'package smoke\n' > "${smoke}/go/a.go"
           (
             cd "${smoke}"
-            "${dist}/gazelle_python-go${go_version}-${platform}${exe}" update -go_prefix=example.com/smoke -mode=print py go > python.out
-            grep -q py_library python.out && grep -q go_library python.out
-            "${dist}/gazelle-go${go_version}-${platform}${exe}" update -go_prefix=example.com/smoke -mode=print go > go.out
+            "${dist}/go_repository_tools-gazelle-go${go_version}-${platform}${exe}" update -go_prefix=example.com/smoke -mode=print go > go.out
             grep -q go_library go.out
           )
           # Oja's Linux targets are glibc 2.31: nothing may need the runner's libc.

@@ -1,9 +1,4 @@
 common --color=no --curses=no
 common --experimental_convenience_symlinks=ignore
-# Oja's default (Oja's .bazelrc): Go is pure unless a target sets pure = "off",
-# as :gazelle does.
-common --@rules_go//go/config:pure
-build -c opt
-build --strip=always
 # The workflow's per-platform options.
 try-import %workspace%/user.bazelrc
